@@ -3,7 +3,266 @@ from unittest.mock import MagicMock
 from flask import g
 from server import app
 from types import SimpleNamespace
+from functools import cache
+from time import time
 import io
+import pymupdf
+import pytest
+from sqlalchemy import create_engine, event, text
+import watermarking_utils as wm
+import server
+from itsdangerous import TimestampSigner
+
+
+@pytest.fixture
+def identification_engine(monkeypatch):
+    engine = create_engine("sqlite://")
+
+    @event.listens_for(engine, "before_cursor_execute", retval=True)
+    def sqlite_binary_comparison(conn, cursor, statement, parameters, context, executemany):
+        # SQLite TEXT already uses BINARY collation and lacks MariaDB's unary BINARY.
+        return statement.replace("BINARY ", ""), parameters
+
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE Documents (id INTEGER PRIMARY KEY, ownerid INTEGER)"))
+        conn.execute(text("""CREATE TABLE Versions (
+            id INTEGER PRIMARY KEY, documentid INTEGER, method TEXT,
+            secret TEXT, intended_for TEXT
+        )"""))
+        conn.execute(text("INSERT INTO Documents VALUES (42, 1), (43, 1), (44, 2)"))
+        conn.execute(text("""INSERT INTO Versions VALUES
+            (1, 42, 'invisible-text', 'single', 'Alice'),
+            (2, 42, 'invisible-text', 'shared', 'Bob'),
+            (3, 42, 'invisible-text', 'shared', 'Charlie'),
+            (4, 43, 'invisible-text', 'unmatched', 'David'),
+            (5, 42, 'redundant-qr', 'unmatched', 'Emma'),
+            (6, 42, 'invisible-text', 'UNMATCHED', 'Frank'),
+            (7, 42, 'INVISIBLE-TEXT', 'unmatched', 'Grace')
+        """))
+    monkeypatch.setitem(app.config, "_ENGINE", engine)
+    try:
+        yield
+    finally:
+        engine.dispose()
+
+
+def identification_pdf(width=595, height=842):
+    with pymupdf.open() as pdf:
+        pdf.new_page(width=width, height=height)
+        return pdf.tobytes()
+
+
+@cache
+def marked_pdf(secret):
+    return wm.apply_watermark(method="invisible-text", pdf=identification_pdf(),
+                              secret=secret, key="test-key")
+
+
+@pytest.fixture(scope="module")
+def qr_pdf():
+    return wm.apply_watermark(method="redundant-qr", pdf=identification_pdf(1000, 1000),
+                              secret="unmatched", key="qr-test-key")
+
+
+def owner_token():
+    return URLSafeTimedSerializer(app.config["SECRET_KEY"], salt="tatou-auth").dumps({
+        "uid": 1, "login": "owner", "email": "owner@example.test"
+    })
+
+
+@pytest.fixture
+def identify(identification_engine):
+    client = app.test_client()
+    token = owner_token()
+
+    def post(doc=42, pdf=marked_pdf("single"), auth=token, **fields):
+        data = {"method": "invisible-text", "key": "test-key", **fields}
+        data = {k: v for k, v in data.items() if v is not None}
+        if pdf is not None:
+            data["file"] = (io.BytesIO(pdf), "copy.pdf", "application/pdf")
+        return client.post(
+            f"/api/identify-document/{doc}", data=data, content_type="multipart/form-data",
+            headers={"Authorization": f"Bearer {auth}"} if auth else {},
+        )
+    return post
+
+
+def assert_identification_error(response, status):
+    assert response.status_code == status, response.get_data(as_text=True)
+    assert response.is_json
+    assert set(response.json) == {"error"}
+    assert isinstance(response.json["error"], str) and response.json["error"].strip()
+
+
+@pytest.mark.parametrize("secret, position, matches", [
+    pytest.param("single", "center", [{"versionid": 1, "intended_for": "Alice"}], id="one-match"),
+    pytest.param("shared", "corners", [
+        {"versionid": 2, "intended_for": "Bob"},
+        {"versionid": 3, "intended_for": "Charlie"},
+    ], id="multiple-matches"),
+    pytest.param("unmatched", None, [], id="no-matches"),
+])
+def test_identify_document(identify, secret, position, matches):
+    response = identify(pdf=marked_pdf(secret), position=position)
+    assert response.status_code == 200, response.data
+    assert response.is_json
+    assert response.json == {
+        "documentid": 42, "method": "invisible-text", "secret": secret, "matches": matches,
+    }
+
+
+@pytest.mark.parametrize("method", ["GET", "PUT"])
+def test_identify_document_unsupported_method(method):
+    response = app.test_client().open("/api/identify-document/42", method=method)
+    assert_identification_error(response, 405)
+    assert response.json == {"error": "method not allowed"}
+    assert set(response.allow) == {"POST", "OPTIONS"}
+
+
+def test_identify_document_head_and_options():
+    client = app.test_client()
+    head = client.head("/api/identify-document/42")
+    options = client.options("/api/identify-document/42")
+    assert head.status_code == 405 and head.is_json
+    assert options.status_code == 200
+    for response in (head, options):
+        assert response.data == b""
+        assert set(response.allow) == {"POST", "OPTIONS"}
+
+
+def test_identify_document_malformed_path():
+    response = app.test_client().post("/api/identify-document/42/extra")
+    assert_identification_error(response, 404)
+    assert response.json == {"error": "invalid identification path"}
+
+
+def test_identify_document_routing_preserves_other_routes():
+    client = app.test_client()
+    with client.get("/style.css") as css:
+        assert css.status_code == 200
+        assert css.mimetype == "text/css"
+    missing = client.get("/api/identify-documentation/42")
+    assert missing.status_code == 404
+    assert missing.mimetype == "text/html"
+    unsupported = client.put("/api/read-watermark/42")
+    assert unsupported.status_code == 405
+    assert unsupported.mimetype == "text/html"
+    assert client.post("/api/read-watermark/42").status_code == 401
+
+
+@pytest.mark.parametrize("kind", ["missing", "invalid", "expired"])
+def test_identify_document_authentication(identify, monkeypatch, kind):
+    token = None
+    if kind == "invalid":
+        token = "invalid-token"
+    elif kind == "expired":
+        old = int(time()) - app.config["TOKEN_TTL_SECONDS"] - 60
+        with monkeypatch.context() as clock:
+            clock.setattr(TimestampSigner, "get_timestamp", lambda self: old)
+            token = owner_token()
+    response = identify(auth=token)
+    assert_identification_error(response, 401)
+    if kind == "expired":
+        assert response.json["error"] == "Token expired"
+
+
+def test_identify_document_ownership(identify):
+    foreign, missing = identify(doc=44), identify(doc=999)
+    for response in (foreign, missing):
+        assert_identification_error(response, 404)
+    assert foreign.data == missing.data
+
+
+@pytest.mark.parametrize("pdf", [None, b"", b"plain text", b"%PDF-1.7\nbroken\n%%EOF"],
+                         ids=["missing", "empty", "disguised", "malformed"])
+def test_identify_document_invalid_pdf(identify, monkeypatch, pdf):
+    reader = MagicMock()
+    monkeypatch.setattr(wm, "read_watermark", reader)
+    assert_identification_error(identify(pdf=pdf), 400)
+    reader.assert_not_called()
+
+
+@pytest.mark.parametrize("fields", [
+    pytest.param({"method": None}, id="missing-method"),
+    pytest.param({"key": None}, id="missing-key"),
+    pytest.param({"key": "   "}, id="blank-key"),
+    pytest.param({"method": ["invisible-text"] * 2}, id="duplicate-method"),
+    pytest.param({"position": "left"}, id="invalid-position"),
+])
+def test_identify_document_invalid_parameters(identify, fields):
+    assert_identification_error(identify(**fields), 400)
+
+
+def test_identify_document_unknown_method(identify):
+    assert_identification_error(identify(method="not-registered"), 405)
+
+
+@pytest.mark.parametrize("failure", ["database", "extraction"])
+def test_identify_document_error_disclosure(identify, monkeypatch, failure):
+    error = RuntimeError("SELECT secret FROM Versions /private/db password=private-test-key")
+    fail = MagicMock(side_effect=error)
+    if failure == "database":
+        monkeypatch.setattr(app.config["_ENGINE"], "connect", fail)
+    else:
+        monkeypatch.setattr(wm, "read_watermark", fail)
+    response = identify()
+    fail.assert_called_once()
+    assert_identification_error(response, 500)
+    assert response.json == {"error": "document identification failed"}
+
+
+@pytest.mark.parametrize("position, status", [("all", 200), ("bad", 400)])
+def test_identify_document_cleanup(identify, tmp_path, monkeypatch, position, status):
+    monkeypatch.setitem(app.config, "STORAGE_DIR", tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+    streams = []
+    parse = server.parse_form_data
+
+    def track_uploads(environ, *, stream_factory, **options):
+        def capture(*args, **kwargs):
+            stream = stream_factory(*args, **kwargs)
+            streams.append(stream)
+            return stream
+        return parse(environ, stream_factory=capture, **options)
+
+    monkeypatch.setattr(server, "parse_form_data", track_uploads)
+    response = identify(position=position)
+    assert response.status_code == status
+    assert streams and all(stream.closed for stream in streams)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("failure", ["missing-watermark", "wrong-key"])
+def test_identify_document_extraction_failure(identify, qr_pdf, failure):
+    if failure == "wrong-key":
+        response = identify(pdf=qr_pdf, method="redundant-qr", key="wrong-key")
+    else:
+        response = identify(pdf=identification_pdf())
+    assert_identification_error(response, 400)
+    assert response.json["error"] == "watermark extraction failed"
+
+
+def test_identify_document_redundant_qr(identify, qr_pdf):
+    response = identify(pdf=qr_pdf, method="redundant-qr", key="qr-test-key")
+    assert response.status_code == 200, response.data
+    assert response.json == {
+        "documentid": 42, "method": "redundant-qr", "secret": "unmatched",
+        "matches": [{"versionid": 5, "intended_for": "Emma"}],
+    }
+
+
+@pytest.mark.parametrize("limit", ["bytes", "pixels-per-page"])
+def test_identify_document_limits(identify, monkeypatch, limit):
+    reader = MagicMock()
+    monkeypatch.setattr(wm, "read_watermark", reader)
+    if limit == "bytes":
+        response = identify(pdf=b"x" * (16 * 1024 * 1024))  # plus multipart overhead
+    else:
+        response = identify(pdf=identification_pdf(1334, 1334), method="redundant-qr")
+    assert_identification_error(response, 413)
+    reader.assert_not_called()
+
 
 def test_healthz_route():
     client = app.test_client()
