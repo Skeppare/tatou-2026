@@ -17,6 +17,7 @@
 - [get-version](#get-version) — **GET** `/api/get-version/<link>`
 - [get-watermarking_methods](#get-watermarking-methods) — **GET** `/api/get-watermarking-methods`
 - [healthz](#healthz) — **GET** `/healthz`
+- [identify-document](#identify-document) — **POST** `/api/identify-document/<int:document_id>`
 - [list-all-versions](#list-all-versions) — **GET** `/api/list-all-versions`
 - [list-documents](#list-documents) — **GET** `/api/list-documents`
 - [list-versions](#list-versions)
@@ -348,6 +349,64 @@ This endpoint reads information contain in a pdf document's watermark with the p
 **Specification**
  * The endpoint MUST return the secret read in the document.
 
+
+## identify-document
+
+**Path**
+
+`POST /api/identify-document/<int:document_id>`
+
+**Description**
+
+`document_id` identifies the original document. The endpoint extracts the watermark secret from the uploaded PDF and returns all matching versions of the original document and their intended recipients.
+
+**Parameters**
+
+Send the following fields as `multipart/form-data`.
+
+- `file` (PDF, required) — The PDF to identify.
+- `method` (string, required) — The watermarking method.
+- `key` (string, required) — The watermarking key.
+- `position` (string, optional) — Accepts `all`, `corners`, or `center`. Position describes embedding and does not control extraction.
+
+Supply each field at most once. The method and key must contain non-whitespace characters. The server validates the PDF content and requires a named upload with at least one page. It rejects PDFs that require a password or structural repair.
+
+The multipart request is limited to 16 MiB and eight parts. PDFs may contain up to 200 pages, each at most 10,000 points wide and high. For QR and combined extraction, the estimated 3× rendering budget is 16 million pixels per page and 200 million pixels in total. Exceeding a limit returns HTTP 413.
+
+**Return**
+
+HTTP 200
+
+```json
+{
+    "documentid": 42,
+    "method": "redundant-qr",
+    "secret": "example-secret",
+    "matches": [
+        {
+            "versionid": 1,
+            "intended_for": "Alice"
+        }
+    ]
+}
+```
+
+If no version matches, the endpoint MUST return HTTP 200 with an empty `matches` array.
+
+If extraction fails because the watermark is missing, invalid, or rejected by the selected method, the endpoint returns HTTP 400. An empty match list is only returned after successful extraction.
+
+All failures MUST return an appropriate HTTP 4xx or 5xx status code and a JSON object containing an `"error"` string.
+
+**Specification**
+
+* **SR1 – Authentication:** The endpoint MUST reject requests without valid authentication with HTTP 401.
+* **SR2 – Authorization:** The endpoint MUST restrict identification to the owner of the original document and return HTTP 404 for nonexistent documents or documents owned by another user.
+* **SR3 – File validation:** The endpoint MUST reject missing, empty, malformed or non-PDF files with HTTP 400.
+* **SR4 – Parameter validation:** The endpoint MUST reject missing or invalid required parameters and invalid optional position values with HTTP 400.
+* **SR5 – Method validation:** The endpoint MUST reject unknown watermarking methods with HTTP 405.
+* **SR6 – Match isolation:** The endpoint MUST return only versions belonging to the specified original document whose stored watermarking method and secret match the requested method and extracted secret.
+* **SR7 – Information disclosure:** The endpoint MUST return JSON error responses without exposing internal exception details, filesystem paths, database queries or sensitive credentials.
+* **SR8 – Temporary file handling:** The endpoint MUST ensure that any temporary uploaded files are removed after processing, including when processing fails.
 
    ## create-watermark
  

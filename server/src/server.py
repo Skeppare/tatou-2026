@@ -8,6 +8,7 @@ from threading import Lock
 from pathlib import Path
 from functools import wraps
 from collections import defaultdict
+from contextlib import ExitStack
 from time import time
 
 import pickle as _std_pickle
@@ -16,7 +17,10 @@ try:
 except Exception:  # dill is optional
     _pickle = _std_pickle
 
+import pymupdf
 from flask import Flask, jsonify, request, g, send_file
+from werkzeug.exceptions import BadRequest, RequestEntityTooLarge
+from werkzeug.formparser import parse_form_data
 from werkzeug.utils import secure_filename
 from werkzeug.security import generate_password_hash, check_password_hash
 from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
@@ -24,7 +28,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.exc import IntegrityError
 
 import watermarking_utils as WMUtils
-from watermarking_method import WatermarkingMethod
+from watermarking_method import WatermarkingMethod, WatermarkingError, load_pdf_bytes
 from rmap_service import RMAPService, InvalidRMAPMessage
 from rmap import RMAPError
 
@@ -982,6 +986,127 @@ def create_app():
             "method": method,
             "position": position
         }), 201
+
+    def validate_identification_pdf(data, method):
+        try:
+            load_pdf_bytes(data)
+            with pymupdf.open(stream=data, filetype="pdf") as pdf:
+                if not pdf.is_pdf or pdf.needs_pass or not pdf.page_count or pdf.is_repaired:
+                    raise BadRequest()
+                if pdf.page_count > 200:
+                    raise RequestEntityTooLarge()
+                remaining = 200_000_000
+                for page in pdf:
+                    rect = page.rect
+                    if rect.is_empty or rect.is_infinite:
+                        raise BadRequest()
+                    if max(rect.width, rect.height) > 10_000:
+                        raise RequestEntityTooLarge()
+                    if method in ("redundant-qr", "combined-watermark"):
+                        # Match the QR reader's 3x rasterization, rounded outwards.
+                        bounds = (rect * pymupdf.Matrix(3, 3)).irect
+                        pixels = bounds.width * bounds.height
+                        remaining -= pixels
+                        if pixels > 16_000_000 or remaining < 0:
+                            raise RequestEntityTooLarge()
+                if pdf.is_repaired:
+                    raise BadRequest()
+        except (ValueError, RuntimeError, pymupdf.FileDataError) as exc:
+            raise BadRequest() from exc
+
+    @app.before_request
+    def identification_routing_errors():
+        # The static catch-all otherwise claims GET/HEAD and adds them to Allow.
+        root = "/api/identify-document"
+        if request.path != root and not request.path.startswith(root + "/"):
+            return None
+        if request.method == "POST" and request.endpoint == "identify_document":
+            return None  # Keep authentication and ID validation in the view.
+        if not request.path.removeprefix(root + "/").isdecimal():
+            return jsonify(error="invalid identification path"), 404
+        if request.method == "OPTIONS":
+            response = app.make_default_options_response()
+        else:
+            response = jsonify(error="method not allowed")
+            response.status_code = 405
+        response.headers["Allow"] = "POST, OPTIONS"
+        return response
+
+    # Keep missing and malformed IDs on the same JSON error path.
+    @app.post("/api/identify-document", defaults={"document_id": None}, strict_slashes=False)
+    @app.post("/api/identify-document/<document_id>")
+    @app.post("/api/identify-document/<int:document_id>")
+    @require_auth
+    def identify_document(document_id: int | str | None):
+        try:
+            if not isinstance(document_id, int) or document_id > 2**64 - 1:
+                return jsonify(error="invalid document id"), 400
+            params = {"doc": document_id, "uid": int(g.user["id"])}
+            with get_engine().connect() as conn:
+                owned = conn.execute(text("""
+                    SELECT id FROM Documents WHERE id = :doc AND ownerid = :uid
+                """), params).first()
+            if not owned:
+                return jsonify(error="document not found"), 404
+
+            if request.mimetype != "multipart/form-data":
+                raise BadRequest()
+            # Keep even partial multipart uploads in memory and close every stream.
+            with ExitStack() as streams:
+                def memory_file(*args, **kwargs):
+                    return streams.enter_context(io.BytesIO())
+
+                _, form, files = parse_form_data(
+                    request.environ, stream_factory=memory_file,
+                    max_content_length=16 * 1024 * 1024, max_form_parts=8,
+                )
+                if len(files.getlist("file")) != 1 or len(files) != 1:
+                    raise BadRequest()
+                upload = files["file"]
+                if not upload.filename:
+                    raise BadRequest()
+                if any(len(form.getlist(k)) != 1 for k in ("method", "key")):
+                    raise BadRequest()
+                method, key = form["method"], form["key"]
+                if not method.strip() or not key.strip():
+                    raise BadRequest()
+                if len(form.getlist("position")) > 1 or form.get("position") not in (
+                    None, "all", "corners", "center"
+                ):
+                    return jsonify(error="invalid position"), 400
+                if method not in WMUtils.METHODS:
+                    return jsonify(error="unknown watermarking method"), 405
+                data = upload.read()
+                if not data:
+                    raise BadRequest()
+
+            validate_identification_pdf(data, method)
+            # Position describes embedding only. Readers inspect the uploaded PDF.
+            try:
+                secret = WMUtils.read_watermark(method=method, pdf=data, key=key)
+            except (WatermarkingError, ValueError, pymupdf.FileDataError):
+                return jsonify(error="watermark extraction failed"), 400
+            if not isinstance(secret, str) or not secret:
+                return jsonify(error="watermark extraction failed"), 400
+
+            with get_engine().connect() as conn:
+                rows = conn.execute(text("""
+                    SELECT v.id AS versionid, v.intended_for
+                    FROM Versions v JOIN Documents d ON d.id = v.documentid
+                    WHERE v.documentid = :doc AND d.ownerid = :uid
+                      AND BINARY v.method = BINARY :method
+                      AND BINARY v.secret = BINARY :secret
+                    ORDER BY v.id
+                """), {**params, "method": method, "secret": secret}).all()
+            matches = [{"versionid": int(r.versionid), "intended_for": r.intended_for}
+                       for r in rows]
+            return jsonify(documentid=document_id, method=method, secret=secret, matches=matches), 200
+        except RequestEntityTooLarge:
+            return jsonify(error="identification limit exceeded"), 413
+        except BadRequest:
+            return jsonify(error="invalid identification request or PDF"), 400
+        except Exception:
+            return jsonify(error="document identification failed"), 500
 
     return app
     
